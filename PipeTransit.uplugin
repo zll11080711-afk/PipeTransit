@@ -1,0 +1,28 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.2.2",
+  "SemVersion": "1.2.2",
+  "GameVersion": "588266",
+  "FriendlyName": "Pipe Transit",
+  "Description": "管道按传送带方式运输，保留液体扬程，优先使用机器副产水。支持已有存档，读取标准管件的流量上限。与其他接管流体模拟的 Mod 不兼容。仅支持 Steam 单机。 Incompatible with other fluid simulation mods.",
+  "Category": "Modding",
+  "CreatedBy": "Pipe Transit",
+  "CanContainContent": false,
+  "EnabledByDefault": true,
+  "Installed": false,
+  "Plugins": [
+    {
+      "Name": "SML",
+      "Enabled": true,
+      "SemVersion": ">=3.12.1"
+    }
+  ],
+  "Modules": [
+    {
+      "Name": "PipeTransit",
+      "Type": "Runtime",
+      "LoadingPhase": "PostDefault"
+    }
+  ]
+}
