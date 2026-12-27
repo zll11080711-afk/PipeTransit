@@ -25,7 +25,7 @@ struct Box
     // quiet in transit. A live upstream level always supersedes this value.
     float carried = Dry;
     // Physical socket heights still exist when a pipe has a loose end.
-    // Only enable this range on isolated prefill networks.
+    // Use both sockets for the last segment, even on a production branch.
     bool hasPhysicalPipeEnds = false;
     float physicalLow = 0, physicalHigh = 0;
     float Ceiling() const { return std::max(lowPort,head == Dry ? carried : head); }
@@ -102,6 +102,7 @@ struct Link
     double net = 0;
     int priority = 0;
     float z = 0;
+    bool spare = false;
     double SignedLoad() const { return direction == 0 ? load : -load; }
 };
 
@@ -121,69 +122,90 @@ class Network
     std::vector<Run> runs;
     bool routesChanged = false;
     bool liftDirty = true;
-    bool prefill = false;
-    std::vector<unsigned char> prefillActive;
-    std::vector<int> prefillDistance, prefillQueue;
+    // Only otherwise unused links may fill. Anchors are the boundaries
+    // with production runs. A free branch can never send back into one.
+    struct Root { int id, hold; };
+    std::vector<Root> roots;
+    std::vector<int> spareLinks, distance, queueFill;
+    bool fillDirty = false;
 
-    bool IsConnectedTree() const
+    void FindSpareLinks()
     {
-        if (boxes.empty() || links.size()!=boxes.size()-1) return false;
-        std::vector<bool> seen(boxes.size());
-        std::vector<int> queue{0};
-        seen[0]=true;
-        for (size_t k=0; k<queue.size(); ++k)
-            for (int p : boxes[queue[k]].ports)
+        roots.clear();
+        spareLinks.clear();
+        // Reserve dynamically balanced runs even while their direction is idle.
+        for (Link& e : links) e.spare = e.direction < 0;
+        for (const Run& r : runs)
+            for (int p : r.path) links[p/2].spare = false;
+        for (int i=0; i<int(links.size()); ++i)
+            if (links[i].spare) spareLinks.push_back(i);
+        if (spareLinks.empty()) return;
+        for (int i=0; i<int(boxes.size()); ++i)
+        {
+            const Box& n=boxes[i];
+            bool main=false, branch=false;
+            for (int p : n.ports)
             {
-                int next=Owner(p^1);
-                if (!seen[next]) { seen[next]=true; queue.push_back(next); }
+                if (links[p/2].spare) branch=true;
+                else main=true;
             }
-        return queue.size()==boxes.size();
+            if (!branch || n.kind==Kind::Sink) continue;
+            if (main) roots.push_back({i,-1});
+            else if (n.kind==Kind::Source) roots.push_back({i,0});
+        }
+        fillDirty=true;
     }
 
     void UpdatePrefillDirections()
     {
-        bool changed = false, live = false;
-        for (int i=0; i<int(boxes.size()); ++i)
+        bool live=false;
+        for (Root& r : roots)
         {
-            auto& n=boxes[i];
-            bool active=n.kind==Kind::Source && (n.stock>0.00001 || n.wet>0);
-            changed |= (prefillActive[i]!=0)!=active;
-            prefillActive[i]=active;
-            live |= active;
-        }
-        // On a quiet line preserve the last routes so batches in flight can
-        // still finish. A returning source will trigger a fresh plan.
-        if (!changed || !live) return;
-        prefillDistance.assign(boxes.size(),-1);
-        prefillQueue.clear();
-        for (int i=0; i<int(boxes.size()); ++i)
-            if (prefillActive[i])
+            if (r.hold>=0)
             {
-                prefillQueue.push_back(i);
-                prefillDistance[i]=0;
+                // Keep intermittent extractors across the gap between batches.
+                int old=r.hold;
+                r.hold=boxes[r.id].stock>0.00001 ? 50 : std::max(0,old-1);
+                fillDirty |= (!old != !r.hold);
             }
-        for (size_t k=0; k<prefillQueue.size(); ++k)
+            live |= r.hold!=0;
+        }
+        if (!live || !fillDirty) return;
+        fillDirty=false;
+        distance.assign(boxes.size(),-1);
+        queueFill.clear();
+        for (const Root& r : roots)
+            if (r.hold)
+            {
+                queueFill.push_back(r.id);
+                distance[r.id]=0;
+            }
+        // Orient a ring away from all active feeds. Equal-depth neighbours
+        // already have their own inlet and need no circulating flow.
+        for (size_t k=0; k<queueFill.size(); ++k)
         {
-            int from=prefillQueue[k];
-            for (int p:boxes[from].ports)
+            int from=queueFill[k];
+            const Box& n=boxes[from];
+            if (n.rate<=0) continue;
+            for (int p : n.ports)
             {
                 int next=Owner(p^1);
-                if (!Allows(p) || prefillDistance[next]>=0) continue;
-                prefillDistance[next]=prefillDistance[from]+1;
-                prefillQueue.push_back(next);
+                const Link& e=links[p/2];
+                if (!e.spare || !Allows(p) || distance[next]>=0) continue;
+                if (liquid && e.z>n.Ceiling()+Tolerance) continue;
+                distance[next]=distance[from]+1;
+                queueFill.push_back(next);
             }
         }
-        // Assign edges, not parents. Two source paths may converge into
-        // the same receiver; never discard the second incoming edge simply
-        // because the destination was already visited.
-        for (Link& e : links)
+        for (int i : spareLinks)
         {
-            int a=prefillDistance[e.end[0]], b=prefillDistance[e.end[1]];
+            Link& e=links[i];
+            int a=distance[e.end[0]], b=distance[e.end[1]];
             e.direction=-1;
-            if (a>=0 && a<b && e.allowed[0]) e.direction=0;
-            if (b>=0 && b<a && e.allowed[1]) e.direction=1;
+            if (a<0 || b<0) continue;
+            if (a<b && e.allowed[0]) e.direction=0;
+            if (b<a && e.allowed[1]) e.direction=1;
         }
-        routesChanged=true;
     }
     std::vector<int> headQueue;
     static constexpr float Tolerance = .01f;
@@ -209,6 +231,7 @@ class Network
         }
         if (!liftDirty) return;
         liftDirty=false;
+        fillDirty=true;
         headQueue.clear();
         for (int i=0; i<int(boxes.size()); ++i)
         {
@@ -384,7 +407,7 @@ class Network
         {
             e.demand = 1;
             e.priority = 0;
-            if (e.direction >= 0) ++degree[e.end[e.direction^1]];
+            if (!e.spare && e.direction >= 0) ++degree[e.end[e.direction^1]];
         }
         auto left = degree;
         for (int i=0; i<count; ++i)
@@ -400,7 +423,7 @@ class Network
             for (int p : boxes[i].ports)
             {
                 Link& e = links[p/2];
-                if (e.direction != p%2) continue;
+                if (e.spare || e.direction != p%2) continue;
                 int j = Owner(p^1);
                 origins[j] |= origins[i];
                 // Dedicated process return > mixed feed > make-up water.
@@ -416,7 +439,7 @@ class Network
             for (int p : boxes[i].ports)
             {
                 Link& e = links[p/2];
-                if (e.direction != ((p%2)^1)) continue;
+                if (e.spare || e.direction != ((p%2)^1)) continue;
                 double branch = e.direction==0 ? e.net : -e.net;
                 e.demand = branch>.001 ? branch : part;
                 need[Owner(p^1)] += part;
@@ -434,13 +457,17 @@ class Network
         {
             return e.direction >= 0 && (e.direction == p%2) == sending;
         };
+        // A loose branch may take only what the production ports leave.
+        auto priority = [sending](const Link& e) {
+            return sending ? (e.spare ? -1 : 0) : e.priority;
+        };
         int top = -10, bottom = 10;
         double total = 0;
         for (int p : n.ports)
         {
             const Link& e = links[p/2];
             if (!eligible(e,p)) continue;
-            int rank = sending ? 0 : e.priority;
+            int rank = priority(e);
             top = std::max(top,rank);
             bottom = std::min(bottom,rank);
             total += e.load;
@@ -450,11 +477,11 @@ class Network
         {
             // Stop make-up water from packing the shared junction while
             // the consumer is stopped. Return water may use the rest.
-            if (rank == top-1 && n.kind == Kind::Junction)
+            if (!sending && rank == top-1 && n.kind == Kind::Junction)
                 budget = std::max(0., budget - n.capacity*.75);
             double weight = 0, sum = 0;
             auto member = [&](const Link& e,int p) {
-                return eligible(e,p) && (sending || rank==e.priority) && e.load>0;
+                return eligible(e,p) && rank==priority(e) && e.load>0;
             };
             for (int p : n.ports)
             {
@@ -523,18 +550,14 @@ public:
         runs.clear();
         routesChanged = true;
         liftDirty = true;
-        // Prefill only isolated, acyclic liquid lines without
-        // useful consumers, so a loose branch cannot divert production flow.
-        // Exclude byproduct water: the dead end is not a disposal destination.
-        int sources = 0;
-        bool productionNetwork = false;
+        bool source=false, destination=false;
         for (const Box& n : boxes)
         {
-            if (n.kind == Kind::Source) { ++sources; productionNetwork |= n.processWater; }
-            productionNetwork |= n.kind == Kind::Tank || n.kind == Kind::Sink;
+            source |= n.kind==Kind::Source;
+            destination |= n.kind==Kind::Sink || n.kind==Kind::Tank;
         }
-        prefill = liquid && sources > 0 && !productionNetwork && IsConnectedTree();
-        prefillActive.assign(prefill ? boxes.size() : 0, 0);
+        roots.clear();
+        spareLinks.clear();
         for (Box& n:boxes)
         {
             n.lowPort=n.highPort=n.ports.empty()?n.z:links[n.ports.front()/2].z;
@@ -543,15 +566,16 @@ public:
                 n.lowPort=std::min(n.lowPort,links[p/2].z);
                 n.highPort=std::max(n.highPort,links[p/2].z);
             }
-            if (prefill && n.kind == Kind::Pipe && n.ports.size() == 1 && n.hasPhysicalPipeEnds)
+            if (liquid && n.kind == Kind::Pipe && n.ports.size() == 1 && n.hasPhysicalPipeEnds)
             {
                 n.lowPort = std::min(n.lowPort, n.physicalLow);
                 n.highPort = std::max(n.highPort, n.physicalHigh);
             }
         }
-        for (Link& e : links) { e.direction = -1; e.net=0; }
-        if (prefill)
+        for (Link& e : links) { e.direction = -1; e.net=0; e.spare=false; }
+        if (!destination)
         {
+            if (source) FindSpareLinks();
             return;
         }
         Branches();
@@ -605,15 +629,22 @@ public:
                 if (r.sideTank >= 0 || r.cross) runs.push_back(std::move(r));
             }
         }
+        if (source) FindSpareLinks();
+    }
+
+    void RateChanged(int id, double value)
+    {
+        if ((boxes[id].rate<=0)!=(value<=0)) fillDirty=true;
+        boxes[id].rate=value;
     }
 
     void Tick()
     {
         for (Box& n : boxes) n.Begin();
         for (Run& r : runs) Balance(r);
-        if (prefill) UpdatePrefillDirections();
         if (routesChanged) Plan();
         if (liquid) UpdateLift();
+        if (!roots.empty()) UpdatePrefillDirections();
         for (Link& e : links)
         {
             e.load = 0;
